@@ -898,9 +898,11 @@ impl StreamWorkerContext {
 
         // Set up ALSA descriptors starting at index 1. A direct plugin (dmix, dsnoop) that is
         // already in xrun returns EPIPE here; recover the same way the worker does mid-run:
-        // prepare, and start again for capture, which play() did not start from XRun.
+        // prepare, and start again for capture, which play() did not start from XRun. alsa's
+        // fill() builds its error with from_code, which keeps libasound's negative return code,
+        // so errno() is -EPIPE here; accept either sign.
         let filled = match stream.handle.fill(&mut descriptors[1..]) {
-            Err(err) if err.errno() == libc::EPIPE => {
+            Err(err) if err.errno().abs() == libc::EPIPE => {
                 error_callback(ErrorKind::Xrun.into());
                 stream
                     .handle
