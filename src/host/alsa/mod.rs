@@ -857,7 +857,12 @@ struct StreamWorkerContext {
 }
 
 impl StreamWorkerContext {
-    fn new(poll_timeout: &Option<Duration>, stream: &StreamInner, rx: &TriggerReceiver) -> Self {
+    fn new(
+        poll_timeout: &Option<Duration>,
+        stream: &StreamInner,
+        rx: &TriggerReceiver,
+        error_callback: &mut (dyn FnMut(Error) + Send + 'static),
+    ) -> Self {
         let poll_timeout: i32 = if let Some(d) = poll_timeout {
             // Round up: a nonzero sub-millisecond timeout must not floor to 0 (a non-blocking poll),
             // but an explicit Duration::ZERO stays 0 so a non-blocking poll can still be requested.
@@ -891,11 +896,24 @@ impl StreamWorkerContext {
             revents: 0,
         };
 
-        // Set up ALSA descriptors starting at index 1
-        let filled = stream
-            .handle
-            .fill(&mut descriptors[1..])
-            .expect("Failed to fill ALSA descriptors");
+        // Set up ALSA descriptors starting at index 1. A direct plugin (dmix, dsnoop) that is
+        // already in xrun returns EPIPE here; recover the same way the worker does mid-run:
+        // prepare, and start again for capture, which play() did not start from XRun.
+        let filled = match stream.handle.fill(&mut descriptors[1..]) {
+            Err(err) if err.errno() == libc::EPIPE => {
+                error_callback(ErrorKind::Xrun.into());
+                stream
+                    .handle
+                    .prepare()
+                    .and_then(|()| match stream.direction {
+                        DeviceDirection::Input => stream.handle.start(),
+                        _ => Ok(()),
+                    })
+                    .and_then(|()| stream.handle.fill(&mut descriptors[1..]))
+                    .expect("Failed to fill ALSA descriptors after xrun recovery")
+            }
+            filled => filled.expect("Failed to fill ALSA descriptors"),
+        };
         debug_assert_eq!(filled, num_descriptors);
 
         Self {
@@ -924,7 +942,7 @@ fn input_stream_worker(
         }
     }
 
-    let mut ctxt = StreamWorkerContext::new(&timeout, stream, &rx);
+    let mut ctxt = StreamWorkerContext::new(&timeout, stream, &rx, error_callback);
     loop {
         if stream.dropping.load(Ordering::Acquire) {
             return;
@@ -981,7 +999,7 @@ fn output_stream_worker(
         }
     }
 
-    let mut ctxt = StreamWorkerContext::new(&timeout, stream, &rx);
+    let mut ctxt = StreamWorkerContext::new(&timeout, stream, &rx, error_callback);
 
     loop {
         if stream.dropping.load(Ordering::Acquire) {
