@@ -862,7 +862,7 @@ impl StreamWorkerContext {
         stream: &StreamInner,
         rx: &TriggerReceiver,
         error_callback: &mut (dyn FnMut(Error) + Send + 'static),
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let poll_timeout: i32 = if let Some(d) = poll_timeout {
             // Round up: a nonzero sub-millisecond timeout must not floor to 0 (a non-blocking poll),
             // but an explicit Duration::ZERO stays 0 so a non-blocking poll can still be requested.
@@ -904,24 +904,46 @@ impl StreamWorkerContext {
         let filled = match stream.handle.fill(&mut descriptors[1..]) {
             Err(err) if err.errno().abs() == libc::EPIPE => {
                 error_callback(ErrorKind::Xrun.into());
-                stream
-                    .handle
-                    .prepare()
-                    .and_then(|()| match stream.direction {
-                        DeviceDirection::Input => stream.handle.start(),
-                        _ => Ok(()),
-                    })
-                    .and_then(|()| stream.handle.fill(&mut descriptors[1..]))
-                    .expect("Failed to fill ALSA descriptors after xrun recovery")
+                stream.handle.prepare()?;
+                if stream.direction == DeviceDirection::Input {
+                    // play() runs concurrently and may have started the PCM after the prepare.
+                    if let Err(err) = stream.handle.start() {
+                        if stream.handle.state() != alsa::pcm::State::Running {
+                            return Err(err.into());
+                        }
+                    }
+                }
+                stream.handle.fill(&mut descriptors[1..])?
             }
-            filled => filled.expect("Failed to fill ALSA descriptors"),
+            filled => filled?,
         };
         debug_assert_eq!(filled, num_descriptors);
 
-        Self {
+        Ok(Self {
             descriptors,
             transfer_buffer,
             poll_timeout,
+        })
+    }
+}
+
+/// Set up the worker's poll context, or report why it could not and return `None` so the
+/// worker exits. The report is never `ErrorKind::Xrun`: an xrun is a condition the worker
+/// recovers from and keeps running, while this worker is about to stop.
+fn start_worker(
+    timeout: &Option<Duration>,
+    stream: &StreamInner,
+    rx: &TriggerReceiver,
+    error_callback: &mut (dyn FnMut(Error) + Send + 'static),
+) -> Option<StreamWorkerContext> {
+    match StreamWorkerContext::new(timeout, stream, rx, error_callback) {
+        Ok(ctxt) => Some(ctxt),
+        Err(err) => {
+            error_callback(Error::with_message(
+                ErrorKind::BackendError,
+                format!("ALSA stream worker failed to start: {err}"),
+            ));
+            None
         }
     }
 }
@@ -944,7 +966,9 @@ fn input_stream_worker(
         }
     }
 
-    let mut ctxt = StreamWorkerContext::new(&timeout, stream, &rx, error_callback);
+    let Some(mut ctxt) = start_worker(&timeout, stream, &rx, error_callback) else {
+        return;
+    };
     loop {
         if stream.dropping.load(Ordering::Acquire) {
             return;
@@ -1001,7 +1025,9 @@ fn output_stream_worker(
         }
     }
 
-    let mut ctxt = StreamWorkerContext::new(&timeout, stream, &rx, error_callback);
+    let Some(mut ctxt) = start_worker(&timeout, stream, &rx, error_callback) else {
+        return;
+    };
 
     loop {
         if stream.dropping.load(Ordering::Acquire) {
